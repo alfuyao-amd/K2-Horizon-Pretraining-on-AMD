@@ -11,7 +11,7 @@ Start at the [repository root](README.md). This is the **kit root** for every se
 | Exercise the native xLLM 7B training loop | `xllm` | 1 | [Three updates, 512 tokens](#native) |
 | Measure 7B at 8K, or another dense model | `primus` | 1 for 0.9B, 3.7B or 7B, 4 for 32B | [Dense runs](#primus-dense) |
 | Measure native 7B at 512 tokens | `xllm` | 8 | [Native performance](#native-perf) |
-| Test a 36B MoVA optimization against its control | `primus` | 8 for training, 1 for reference | [36B at 8K](#mova) |
+| Compare 36B MoVA R143 with its control | `primus` | 1 for reference, then 8 for training | [Stage 36B](#mova) · [Dedicated compute stream](#mova-isolation) · [Original launcher](#mova-original) |
 | Measure 375B at 512 or 8,192 tokens | `both` | 4 nodes of 8 plus reference preparation | [Primus pipeline](#pipeline) |
 | Test a 7B entry point in the other framework | `both` | 1 or 8 | [Two integrations](#bridges) |
 | Test native xLLM 36B or 375B | `xllm` | 8 or 4 nodes of 8 | [Other native cases](#native-sparse) |
@@ -516,17 +516,23 @@ B at GBS 1,024 and S=512 observed 131,295 → 172,636 tokens/s across eight GPUs
 <a id="mova"></a>
 ## 6. Primus 36B MoVA at 8K
 
-Follow [setup](#setup) with `primus`, including the [path variables](#paths). See [the controlled comparison](TECHNICAL_REPORT.md#mova). This experiment uses the Primus MoVA backend, expert parallelism of two and a deterministic synthetic token stream. It compares a control and a candidate in both orders, on the same eight GPUs. The 32-position forward reference uses a different, fixed natural-language sample.
+To reproduce the [two-host results](TECHNICAL_REPORT.md#mova-isolation), complete steps 1 and 2 once, then run [step 3A](#mova-isolation) twice in separate processes on each host. For the original comparison, choose [step 3B](#mova-original) instead. Each trial compares R123 (A) with R143 (B) on the same eight GPUs. Both use expert parallelism of two and deterministic synthetic token IDs. The separate 32-position reference uses fixed natural language.
 
-1. Stage the 48 official shards and metadata on a connected host. The downloader requires **more than 100 GB free**. It works in the current directory and verifies the pinned revision and checksums. Review the pinned `configuration_k2_horizon.py` and `modeling_k2_horizon.py` before the next step. Only the reference builder imports those local model sources after checking their hashes.
+### 1. Stage the weights on a connected Linux host
+
+Start at the kit root. Run [setup](#setup) with `primus` and [set the paths](#paths). Use a path without spaces, Python 3.12, **curl** and **more than 100 GB free**. Run this in the host shell before opening the container. The tested v26.10 image lacks curl. The downloader verifies all 48 shards and the metadata against the pinned revision.
 
 ```bash
+command -v curl
 export MV="$WORK/mova36"
 mkdir -p "$MV/weights"
-(cd "$MV/weights" && python "$M/download.py")
+(cd "$MV/weights" && python3 "$M/download.py")
+test -s "$MV/weights/verified.json"
 ```
 
-2. Restore the §1 variables on a host with one visible MI355X. Use the staged directory from step 1. Generate the reference after reviewing the model sources.
+### 2. Build the reference on one MI355X
+
+Review the downloaded `configuration_k2_horizon.py` and `modeling_k2_horizon.py`. The reference builder imports these local files after verifying their hashes. Use the [v26.10 container command](#containers) with the entire kit mounted writable at `/kit` and private local storage at `/scratch`. Inside the container, start in `/kit`, [restore the paths](#paths) and [check for one visible GPU](#preflight). These examples use the default `/kit/work`. If staging elsewhere, transfer the complete verified directory, including receipts.
 
 ```bash
 export MV="$WORK/mova36"
@@ -535,7 +541,48 @@ python "$M/hf_reference.py" --weights "$MV/weights" --work "$MV/hfref" --meta-on
 python "$M/hf_reference.py" --weights "$MV/weights" --work "$MV/hfref"
 ```
 
-3. On a dedicated eight-GPU node, restore the §1 variables. Check `weights/verified.json`, `hfref/tokens.json` and `hfref/hf_logits.safetensors` under `$WORK/mova36`. Keep the reference stack fixed. The launcher checks the device type, Gluon operations and reference bytes, starts training and runs the measurement check.
+Exit the reference container. Keep `work/mova36/weights` and `work/mova36/hfref` together. Both training paths use the same verified inputs.
+
+<a id="mova-isolation"></a>
+### 3A. Train with a dedicated compute stream
+
+Use a dedicated Linux node with eight MI355X GPUs. Start a **fresh [v26.10 container](#containers)** on that allocation. Use the same command with `-v "$PWD:/kit:ro"` for the kit and `-v "$LOCAL_SCRATCH:/scratch"` for writable node-local storage. Keep the restored Git repositories and their metadata under `/kit/work`. The scratch filesystem must allow execution and have room for another source tree, compiler caches, logs and raw traces. Keep the scheduler's device mask intact. The probe requires HIP `7.18.26451`, Python 3.12, all 256 compute units per GPU, normal priority and the default HIP queue policy. Use the image's Git, Bash, GNU coreutils and `torchrun`.
+
+Inside the container, run the [device check](#preflight) with `EXPECTED=8`. Then run the following from the kit root. Choose an unused trial name. The runner rejects an existing destination.
+
+```bash
+set -euo pipefail
+umask 077
+cd /kit
+export WORK="$PWD/work" RUNS=/scratch/runs
+export P="$WORK/Primus" MV="$WORK/mova36"
+mkdir -p "$RUNS"
+TRIAL="$RUNS/mova-private-01"
+sha256sum -c SHA256SUMS
+test -s "$MV/weights/verified.json"
+test -s "$MV/hfref/tokens.json"
+test -s "$MV/hfref/hf_logits.safetensors"
+python -IB mova36-isolation/run.py "$P" "$TRIAL" --train "$MV"
+```
+
+The [runner](mova36-isolation/run.py) copies the pinned Git revisions, applies the four-file patch in the trial directory and checks the [staged tree](PORTING.md#mova-isolation). It creates a dedicated HIP stream for main computation and sets the regular queue pool limit to one. Use this entry point for the isolated run. The original `train.sh` only accepts limits of 2 or 3.
+
+1. Expect `PROBE_CHECK_PASS` after the eight-rank test of gradients, transfers, device masks and queue separation. If it stops, inspect `$TRIAL/probe.log` before retrying. Use an allocation with `HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK`, `DEBUG_HIP_DYNAMIC_QUEUES` and `DEBUG_HIP_IGNORE_STREAM_PRIORITY` unset.
+2. Expect `PASS MoVA training and rank timing` and both `base` and `winner` queue checks. Each capture must show 1,184 collective kernels on a queue separate from the main compute queue. The checker also reports auxiliary operations that still use the communication queue.
+3. Require exit code zero and `R143 target reached for this run`. The checker tests the [paired speed criteria](#mova-checks) and separately requires at least **9,985.90 target tokens/s/GPU** pooled over B1 and B2. A numerical or timing pass alone is insufficient. Review the [overlap evidence and limits](TECHNICAL_REPORT.md#mova-isolation).
+
+Keep the complete trial directory, including `probe.log`, the staged Primus tree, `result/summary.json`, eight rank logs and the raw and compressed traces in `result/base-trace` and `result/winner-trace`. Recheck the saved run without launching training from `/kit` with the same `TRIAL` path.
+
+```bash
+python -B mova36-isolation/check.py "$TRIAL"
+```
+
+Repeat step 3A in a new process on the same eight GPUs with `mova-private-02`. Use separate destinations on each host. Save all valid and failed attempts before releasing scratch space. Review logs and traces for local paths and device identifiers before sharing. To return to the original implementation, use the unchanged checkout in step 3B.
+
+<a id="mova-original"></a>
+### 3B. Run the original launcher
+
+On a dedicated eight-GPU node, use the [v26.10 container](#containers) with a writable run directory. Restore the [§1 variables](#paths) and [check eight devices](#preflight). Keep the same inputs from steps 1 and 2. The launcher checks the device type, Gluon operations and reference bytes, starts training and runs the measurement check.
 
 ```bash
 export MV="$WORK/mova36"
@@ -549,16 +596,19 @@ To recheck a completed run without launching training, keep the eight rank logs 
 python "$M/measure.py" "$RUNS/mova-8k/summary.json"
 ```
 
-Expect `MOVA_GLUON76`, a successful Primus exit and an `ABBA control=... candidate=...` line. Retain `console.log`, `primus.log`, `summary.json` and all per-rank evidence. After the diagnostic, the order must be **base, winner, confirm, repeat**. Each arm warms up twice and times 40 updates, each with 64 × 8,192 targets. Pool the first and last arms as A, the middle two as B.
+<a id="mova-checks"></a>
+### Check either training path
+
+Expect `MOVA_GLUON76`, a successful Primus exit and an `ABBA control=... candidate=...` line. Retain `console.log`, `primus.log`, `summary.json` and all per-rank evidence. After the diagnostic, the order must be **base, winner, confirm, repeat**. Each arm warms up twice and times 40 updates, each with 64 × 8,192 targets. Pool the first and last arms as A, the middle two as B. The scorer compares R143 against R123 within the same launch. To compare the two launchers, compare B with B on the same devices.
 
 **R143 reference.** Keep BF16, eight sequences per GPU, global batch 64 and synthetic token IDs. Both arms use the two-hop feed-forward input-gradient reduction. The candidate computes remote rows first to overlap transfers with local work and combines two weight gradients in one kernel. Count every timed update, including allocation retries. In A–B–B–A order, the measured windows took 268.2816, 262.7171, 262.3110 and 268.5570 seconds. Divide 41,943,040 positions per arm by the sum of its two windows in seconds and by eight GPUs. The measured rates were **9,766.21 → 9,985.90 tokens/s/GPU (+2.25%)**.
 
 **Check the result.** For the independent 32-token input, require at least 25 matching top-1 choices, absolute loss difference at most 0.12, maximum logit error at most 4 and CE difference at most 0.001. The summary checker validates window order, lengths, status, finite times and target counts. A speed claim additionally requires the numerical checks, two complete candidate windows, control drift at most 0.5%, candidate gain strictly above 1%, and a review of the communication traces. A successful summary alone does not establish all of those conditions.
 
 <a id="queue-check"></a>
-### Optional 36B diagnostic for communication overlap
+### Optional diagnostic for the original launcher
 
-Run the default test first. Its `queue-limit.txt` should record `GPU_MAX_HW_QUEUES=2`. If throughput varies across hosts or restarts, keep the allocation, container, model files and input fixed. Repeat in a new process with the same eight GPUs and a fresh output directory.
+For this diagnostic, start with [step 3B](#mova-original). Its `queue-limit.txt` should record `GPU_MAX_HW_QUEUES=2`. If throughput varies across hosts or restarts, keep the allocation, container, model files and input fixed. Repeat in a new process with the same eight GPUs and a fresh output directory.
 
 ```bash
 export MV="$WORK/mova36"
@@ -568,7 +618,7 @@ cat "$RUNS/mova-8k-q3/queue-limit.txt"
 python "$M/measure.py" "$RUNS/mova-8k-q3/summary.json"
 ```
 
-`MOVA_HW_QUEUES` accepts 2 or 3. The launcher sets the HIP queue limit before starting any workers. Check for `GPU_MAX_HW_QUEUES=3` in the second run. Compare control with control and candidate with candidate across the two launches. The gain printed by each scorer compares the two implementations **within** that launch. Keep the memory checks enabled. If either candidate window is missing, report the stop condition and exclude that launch from rate comparisons.
+The original `train.sh` accepts 2 or 3 for `MOVA_HW_QUEUES`. The launcher sets the HIP queue limit before starting any workers. Check for `GPU_MAX_HW_QUEUES=3` in the second run. Compare control with control and candidate with candidate across the two launches. The gain printed by each scorer compares the two implementations **within** that launch. Keep the memory checks enabled. If either candidate window is missing, report the stop condition and exclude that launch from rate comparisons.
 
 For an overlap diagnosis, inspect the communication and compute intervals in the per-rank profiles. Compare the hardware queue IDs and time ranges of expert-parallel V-gradient exchange and expert-gradient reduce-scatter with the main compute kernels. A limit alone does not establish queue placement. See [the measured queue experiment](TECHNICAL_REPORT.md#queues).
 

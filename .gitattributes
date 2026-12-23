@@ -7,3 +7,4 @@ SHA256SUMS text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
 LICENSES/* -text
+mova36-isolation/* -text

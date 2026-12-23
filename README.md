@@ -2,13 +2,14 @@
 
 [Run guide](REPRODUCE.md) · [Technical report](TECHNICAL_REPORT.md) · [Porting guide](PORTING.md) · [Third-party notices](THIRD_PARTY.md)
 
-Use the public K2 Horizon checkpoints to run short, reproducible pretraining tests on AMD Instinct GPUs. Each recipe specifies the input, batch size, numerical checks and timing window. The checkpoints download separately. The repository includes the code changes for Primus and native xLLM as incremental Git bundles.
+Use the public K2 Horizon checkpoints to run short, reproducible pretraining tests on AMD Instinct GPUs. Each recipe specifies the input, batch size, numerical checks and timing window. The checkpoints download separately. The repository includes incremental Git bundles for Primus and native xLLM. The optional [36B compute-stream patch](REPRODUCE.md#mova-isolation) applies to a separate copy of the restored Primus source.
 
 | Start here | Hardware | What you can verify |
 |---|---|---|
 | [Native xLLM 7B](#native-start) | 1 MI355X | Check the source on CPU, then run three optimizer updates on one GPU. |
 | [Primus 7B at 8K](REPRODUCE.md#primus-dense) | 1 MI355X | Measure ten timed updates after five warmups. |
 | [Primus 7B on gfx942](REPRODUCE.md#gfx942) | 1 MI325X or 1 MI300X | Choose the attention and memory settings for your GPU. |
+| [Primus 36B at 8K](REPRODUCE.md#mova) | 1 MI355X for the reference, then 8 on one host | Run R143 with a dedicated compute stream and check that collective operations use a separate queue. |
 | [All recipes](#recipes) | 1–32 GPUs | Find dense, expert-parallel and pipeline runs by model. |
 
 ## 1. Get the files
@@ -64,7 +65,7 @@ Choose one row. Each run guide links to its setup. For Primus dense jobs, place 
 | 7B Primus · 8K tokens | 1 MI355X | [Measure throughput](REPRODUCE.md#primus-dense) | [Dense kernels](TECHNICAL_REPORT.md#dense) |
 | 7B Primus · 8K tokens | 1 MI325X or MI300X | [Run on gfx942](REPRODUCE.md#gfx942) | [Attention and memory](TECHNICAL_REPORT.md#gfx942) |
 | 0.9B, 3.7B or 32B Primus · 8K | 1, 1 or 4 MI355X | [Dense variants](REPRODUCE.md#dense-variants) | [Mapping and tuning](TECHNICAL_REPORT.md#dense) |
-| 36B MoVA Primus · 8K | 8 MI355X | [Compare two configurations](REPRODUCE.md#mova) | [R143 performance](TECHNICAL_REPORT.md#mova) |
+| 36B MoVA Primus · 8K | 8 MI355X | [Stage inputs](REPRODUCE.md#mova) · [Dedicated compute stream](REPRODUCE.md#mova-isolation) · [Original launcher](REPRODUCE.md#mova-original) | [Two-host results](TECHNICAL_REPORT.md#mova-isolation) · [R143](TECHNICAL_REPORT.md#mova) |
 | 375B Primus PP4 · 512 or 8K | 32 MI355X | [Stage and run two windows](REPRODUCE.md#pipeline) | [512 timing](TECHNICAL_REPORT.md#s512) · [8K checks](TECHNICAL_REPORT.md#s8192) |
 | 36B or 375B xLLM · 512 | 8 or 32 MI355X | [Native checks and PP4](REPRODUCE.md#native-sparse) | [36B](TECHNICAL_REPORT.md#native-36b) · [375B PP4](TECHNICAL_REPORT.md#native-pp4) |
 | 7B xLLM ↔ Primus | 1 or 8 MI355X | [Integration tests](REPRODUCE.md#bridges) | [Route B](TECHNICAL_REPORT.md#route-b) · [Route C](TECHNICAL_REPORT.md#route-c) |

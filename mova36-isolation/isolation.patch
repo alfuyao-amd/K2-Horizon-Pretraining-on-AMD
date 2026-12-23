@@ -1,0 +1,292 @@
+diff --git a/examples/mova_fsdp/train-private1.sh b/examples/mova_fsdp/train-private1.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1c1b82a410e87d93fd12830261df8f5847cb00f
+--- /dev/null
++++ b/examples/mova_fsdp/train-private1.sh
+@@ -0,0 +1,83 @@
++#!/usr/bin/env bash
++# Launch only on one dedicated 8x MI355X node. No scheduler or network calls.
++set -euo pipefail
++umask 077
++[[ $# == 2 && -z "${PYTHONOPTIMIZE:-}" ]] || { echo "usage: bash train.sh INPUT_ROOT NEW_OUTPUT" >&2; exit 2; }
++# Experimental only. One private compute queue plus one regular pool slot.
++# Require explicit opt-in, matching code and unmodified ROCm CU/priority settings.
++[[ ${MOVA_HW_QUEUES:-} == 1 && -z ${DEBUG_HIP_DYNAMIC_QUEUES:-} && -z ${DEBUG_HIP_IGNORE_STREAM_PRIORITY:-} ]] || {
++    echo "Expected experimental MOVA_HW_QUEUES=1 and stock HIP policy" >&2
++    exit 2
++}
++[[ -z ${HSA_CU_MASK:-} && -z ${ROC_GLOBAL_CU_MASK:-} ]] || { echo "Unexpected CU policy" >&2; exit 2; }
++pkg=$(cd "$(dirname "$0")" && pwd -P)
++(
++    cd "$pkg/../.."
++    sha256sum --check --strict - <<'PINS'
++bb0c7fafab5b07fb7a218a77f98401ce9bab0153bd0352abf8fe1689b9fa8f76  primus/backends/mova_fsdp/trainer.py
++3e8b9195900624f27ace9553da6c9a0a2e21731507c9fdceb0aec73f7e22c24c  primus/backends/mova_fsdp/network.py
++03842aca2416dafdff57b7f4fb3b7b41a7b1ac5dcc2a31dadf96fa9d9209cf51  primus/backends/mova_fsdp/private_compute.py
++91556010dfbbb217de0d1ad18275bce437e35d8633e1b20dee65f55e8b596c20  examples/mova_fsdp/train.sh
++8cfe2fbc52f9be858cc64d2e7a8e1a0f41c4a6b95c9ad67e65e697d1eff67430  examples/mova_fsdp/measure.py
++48254b6bf8cb91bd30211b9ba1fa244aee5e77fcd2bc165ae6f076c2a34ff04a  primus/backends/mova_fsdp/trace_gpu.py
++ab6492b2b5851bf39a30ed550f2c8f2b75e7bdc15e12248e47f878161a7edc67  primus/backends/mova_fsdp/relay.py
++PINS
++)
++export GPU_MAX_HW_QUEUES=1
++export MOVA_INPUT=$(realpath -e "$1")
++out=$(realpath -m "$2")
++test -s "$MOVA_INPUT/weights/verified.json"
++test -s "$MOVA_INPUT/hfref/hf_logits.safetensors"
++mkdir "$out"
++printf 'GPU_MAX_HW_QUEUES=%s\n' "$GPU_MAX_HW_QUEUES" | tee "$out/queue-limit.txt"
++export MOVA_OUT="$out" PRIMUS_EXP_NAME=k2_mova_ep2night
++cd "$pkg/../.."
++export PRIMUS_AUTO_DEPS_SYNC=0 PRIMUS_SKIP_PIP=1 PRIMUS_USER=trainer PRIMUS_TEAM=training PRIMUS_GPU_MODEL=MI355X
++export WANDB_MODE=disabled HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
++export MASTER_ADDR=127.0.0.1 MASTER_PORT="${MASTER_PORT:-29806}" NNODES=1 NODE_RANK=0 GPUS_PER_NODE=8
++export IP_INTERFACE=lo NCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=4
++export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD:${PYTHONPATH:-}"
++export PRIMUS_CACHE_ROOT="$out/cache" PRIMUS_WORKSPACE="$out/output" DATA_PATH="$out/data"
++export XDG_CACHE_HOME="$out/cache"
++mkdir "$out/data" "$out/output" "$out/cache"
++unset BACKEND_PATH PYTORCH_CUDA_ALLOC_CONF PYTORCH_HIP_ALLOC_CONF
++export MOVA_ROUND=ep2round PYTORCH_ALLOC_CONF='roundup_power2_divisions:[1024:64,2048:8,>:8]'
++export MOVA_SLOT_IMPL=triton MOVA_COHORT=hybrid
++export MOVA_VARIANT=turbo MOVA_RECOMPUTE=full MOVA_MIX=1 MOVA_EP=2
++export MOVA_TRAIN_SECONDS=2105 MOVA_EP_BACKEND=split MOVA_ARM_PLAN=combo
++MOVA_ALLOCATION=$(python -ISB -c 'import uuid;print(uuid.uuid4().hex)')
++export MOVA_ALLOCATION
++python -B - <<'PY'
++import torch, os, json, hashlib
++from pathlib import Path
++# Require the public Gluon API in the real image. No synthetic GPU calls.
++import triton
++from primus.backends.mova_fsdp import tight
++for lib,methods in (
++        (tight.gl,("allocate_shared_memory","barrier","convert_layout","DotOperandLayout","BlockedLayout","SliceLayout","SwizzledSharedLayout","exp2","full","where","arange","program_id","static_range")),
++        (tight.gl.shared_memory_descriptor,("load","store","permute","reshape")),
++        (tight.cdna4,("mfma","buffer_load","buffer_store")),
++        (tight.ac,("buffer_load_to_shared","commit_group","wait_group"))):
++    assert all(callable(getattr(lib,key,None)) for key in methods)
++assert callable(tight.gl.amd.AMDMFMALayout) and tight._dkv_tight.__name__=="_dkv_tight"
++print("MOVA_GLUON76",triton.__version__,"cdna4_direct_lds",flush=True)
++root = Path(os.environ["MOVA_INPUT"]) / "hfref"
++assert torch.version.hip and torch.cuda.device_count() == 8
++assert all("MI355X" in torch.cuda.get_device_name(i) for i in range(8))
++assert hashlib.sha256((root/"tokens.json").read_bytes()).hexdigest() == "19a42a1e36c7126c674cb65550f82b5a355135c337897c18bfc7951fff227988"
++data = (root/"hf_logits.safetensors").read_bytes()
++# Header key order can differ when safetensors serializes metadata.
++# Accept only a byte-equivalent encoding of the recorded logits, never a weaker numerical gate.
++expected = "b2e3f5f77fcc6e4311d89b8a71dc946e166534170ee66d194aed8435a3c27eb3"
++if hashlib.sha256(data).hexdigest() != expected:
++    n = int.from_bytes(data[:8], "little")
++    header = json.loads(data[8:8+n])
++    header["__metadata__"] = dict(reversed(list(header["__metadata__"].items())))
++    canonical = json.dumps(header, separators=(",", ":")).encode().ljust(n)
++    assert hashlib.sha256(data[:8] + canonical + data[8+n:]).hexdigest() == expected, "Check reference stack and logits"
++PY
++timeout --kill-after=8s 2355s bash primus-cli direct --log_file "$out/primus.log" \
++    --env PYTHONPATH="$PYTHONPATH" --env GPU_MAX_HW_QUEUES="$GPU_MAX_HW_QUEUES" \
++    --env MOVA_ALLOCATION="$MOVA_ALLOCATION" --env MOVA_ROUND="$MOVA_ROUND" \
++    -- train pretrain --config examples/mova_fsdp/MI355X_ep2.yaml 2>&1 | tee "$out/console.log"
++python -B "$pkg/measure.py" "$out/summary.json"
+diff --git a/primus/backends/mova_fsdp/network.py b/primus/backends/mova_fsdp/network.py
+index 6c3efa3222b33e87c4cce95a52cfb2d6e4e5754b..19aa57a0e2b524f39d1c45b82c2736e6703827cd 100644
+--- a/primus/backends/mova_fsdp/network.py
++++ b/primus/backends/mova_fsdp/network.py
+@@ -87,7 +87,7 @@ def offset_deltas(counts):
+ def update_bias(blocks,dp,dpg,positions,first):
+     rows=blocks[3:]
+     counts=torch.stack([torch.cat((m.v_counts,m.ffn_counts)) for m in rows])
+-    dist.all_reduce(counts,group=dpg)
++    dist.all_reduce(counts,group=dpg,async_op=True).wait()
+     delta_v,delta_f=offset_deltas(counts)
+     tensors=[p for m in rows for p in (m.v_bias,m.ffn_bias)]
+     offsets=[d[j] for j in range(45) for d in (delta_v,delta_f)]
+diff --git a/primus/backends/mova_fsdp/private_compute.py b/primus/backends/mova_fsdp/private_compute.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a576480c04312d491ca9470d9ec1761e0846d83
+--- /dev/null
++++ b/primus/backends/mova_fsdp/private_compute.py
+@@ -0,0 +1,115 @@
++"""Per-worker HIP stream, preserving the inherited device mask and default priority.
++
++One instance for the entire worker lifetime. Normal streams retain the stock pool.
++Never destroy an ExternalStream's handle while PyTorch can still reference it.
++"""
++import ctypes as C
++import hashlib
++import json
++import os
++from pathlib import Path
++
++import torch
++
++
++# Torch's caching allocator and other stream-keyed caches can outlive the trainer.
++# Keep the raw stream and runtime alive through worker exit, when HIP tears down.
++_retained = []
++
++
++def require(condition, message):
++    if not condition:
++        raise RuntimeError(message)
++
++
++def runtime():
++    names = {os.path.realpath(line.split(None, 5)[5]) for line in
++             Path("/proc/self/maps").read_text().splitlines() if "/libamdhip64.so" in line}
++    require(len(names) == 1, "Expected exactly one already-loaded HIP runtime")
++    hip = C.CDLL(names.pop(), mode=os.RTLD_NOW | os.RTLD_NOLOAD)
++    H, W, I, P = C.c_void_p, C.c_uint32, C.c_int, C.POINTER
++    for name, sig in {
++        "hipGetDevice": [P(I)],
++        "hipExtStreamGetCUMask": [H, W, P(W)],
++        "hipExtStreamCreateWithCUMask": [P(H), W, P(W)],
++        "hipStreamGetPriority": [H, P(I)],
++        "hipStreamGetFlags": [H, P(W)],
++        "hipStreamDestroy": [H],
++    }.items():
++        fn = getattr(hip, name)
++        fn.argtypes, fn.restype = sig, I
++    return hip
++
++
++def check(fn, *args):
++    status = fn(*args)
++    require(status == 0, f"{fn.__name__} failed with HIP status {status}")
++
++
++def mask_of(hip, stream, visible):
++    mask = (C.c_uint32 * ((visible + 31) // 32))()
++    check(hip.hipExtStreamGetCUMask, stream, len(mask), mask)
++    bits = int.from_bytes(bytes(mask), "little")
++    require(bits and bits.bit_length() <= visible, "Empty or out-of-range inherited mask")
++    return mask
++
++
++def activate(rank):
++    require(not _retained and torch.version.hip, "Expected a fresh ROCm rank")
++    require(os.environ.get("GPU_MAX_HW_QUEUES") == "1", "Expected experimental Q1 pool")
++    require(not any(os.getenv(k) for k in ("DEBUG_HIP_DYNAMIC_QUEUES",
++            "DEBUG_HIP_IGNORE_STREAM_PRIORITY", "HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")),
++            "Unexpected queue or CU override, leave runtime policy untouched")
++    previous = torch.cuda.current_stream(rank)
++    require(previous == torch.cuda.default_stream(rank) and previous.cuda_stream == 0,
++            "Expected legacy default stream at setup")
++    require(torch.cuda.current_device() == rank, "Unexpected current device")
++    hip = runtime()
++    device = C.c_int(-1)
++    check(hip.hipGetDevice, C.byref(device))
++    require(device.value == rank, "HIP and Torch disagree on current device")
++    visible = torch.cuda.get_device_properties(rank).multi_processor_count
++    require(0 < visible <= 256 and "MI355X" in torch.cuda.get_device_name(rank),
++            "Unexpected device or CU count")
++    inherited = mask_of(hip, None, visible)
++    original = bytes(inherited)
++    handle = C.c_void_p()
++    check(hip.hipExtStreamCreateWithCUMask, C.byref(handle), len(inherited), inherited)
++    require(handle.value, "HIP returned a null stream")
++    try:
++        actual = bytes(mask_of(hip, handle, visible))
++        require(original == bytes(inherited) == actual, "HIP CU mask changed")
++        priority, flags = C.c_int(99), C.c_uint32(99)
++        check(hip.hipStreamGetPriority, handle, C.byref(priority))
++        check(hip.hipStreamGetFlags, handle, C.byref(flags))
++        require(flags.value == 0 and priority.value == previous.priority == 0,
++                "Unexpected private HIP flags or priority")
++        stream = torch.cuda.ExternalStream(handle.value, device=rank)
++        require(stream.cuda_stream == handle.value and stream.priority == 0,
++                "ExternalStream does not match HIP")
++    except BaseException:
++        check(hip.hipStreamDestroy, handle)
++        raise
++    _retained.append((hip, handle, stream, previous))
++    stream.wait_stream(previous)
++    torch.cuda.set_stream(stream)
++    require(torch.cuda.current_stream(rank) == stream, "Private stream was not selected")
++    print("MOVA_PRIVATE_QUEUE " + json.dumps(dict(
++        rank=rank, visible_cus=visible, inherited_cus=int.from_bytes(original, "little").bit_count(),
++        inherited_sha256=hashlib.sha256(original).hexdigest(),
++        requested_sha256=hashlib.sha256(bytes(inherited)).hexdigest(),
++        readback_sha256=hashlib.sha256(actual).hexdigest(), words=len(inherited),
++        flags=flags.value, priority=priority.value, pool=1,
++        private_current=True, hip=torch.version.hip)), flush=True)
++    return stream, previous
++
++
++def finish(state, on_error=False):
++    stream, previous = state
++    try:
++        if not on_error:
++            require(torch.cuda.current_stream() == stream, "Unexpected stream at cleanup")
++            stream.synchronize()
++    finally:
++        torch.cuda.set_stream(previous)
++    require(torch.cuda.current_stream() == previous, "Default stream not restored")
+diff --git a/primus/backends/mova_fsdp/trainer.py b/primus/backends/mova_fsdp/trainer.py
+index a83e93110b3ca401bb07e37fa0eaadf8d1116d62..de81bf499294871ac8fae7f7c354328769ceec85 100644
+--- a/primus/backends/mova_fsdp/trainer.py
++++ b/primus/backends/mova_fsdp/trainer.py
+@@ -128,6 +128,8 @@ class MoVATrainer(BaseTrainer):
+         self.inputs=Path(os.environ["MOVA_INPUT"])
+         assert self.world_size==8 and self.local_rank==self.rank and self.variant in ("turbo","eager")
+         torch.cuda.set_device(self.local_rank)
++        from . import private_compute
++        self._private_state=private_compute.activate(self.local_rank)
+         self.device=torch.device("cuda",self.rank)
+         if not dist.is_initialized():
+             dist.init_process_group("nccl",timeout=timedelta(seconds=300))
+@@ -449,7 +451,7 @@ class MoVATrainer(BaseTrainer):
+             self.verify_grad(name,"expert_verify",bank,bank.v,self.mesh["edp"].get_group(),self.edp)
+         norms=torch.stack(torch._foreach_norm(all_grads,2))
+         squared=norms.square().sum()
+-        dist.all_reduce(squared)
++        dist.all_reduce(squared,async_op=True).wait()
+         norm=squared.sqrt()
+         if name.endswith("_s8192m8"):
+             # Retain the already-computed 519 local norms only until the guard.
+@@ -594,7 +596,7 @@ class MoVATrainer(BaseTrainer):
+             local_aux=aux.detach()
+             bad_aux=(~torch.isfinite(local_aux))|(local_aux<=0)|(local_aux>100)
+             total=torch.stack((loss.detach().float(),bad_aux.float()))
+-            dist.all_reduce(total)
++            dist.all_reduce(total,async_op=True).wait()
+             n,l,a=norm.item(),total[0].item()/8.,local_aux.item()
+             bad=int(total[1].item())
+             if bad or not (0<n<512 and 0<l<32):
+@@ -781,7 +783,7 @@ class MoVATrainer(BaseTrainer):
+                 local_aux=aux.detach()
+                 bad=(~torch.isfinite(local_aux))|(local_aux<=0)|(local_aux>100)
+                 total=torch.stack((loss.detach().float(),bad.float()))
+-                dist.all_reduce(total)
++                dist.all_reduce(total,async_op=True).wait()
+                 n,l,a=norm.item(),total[0].item()/8.,local_aux.item()
+                 invalid=bool(total[1].item()) or not (0<n<512 and 0<l<32)
+                 if paired or invalid:
+@@ -805,7 +807,7 @@ class MoVATrainer(BaseTrainer):
+                     rejected.append("plain" if plain else "kineto")
+                 if paired and not plain:
+                     mismatch=torch.tensor(int(diagnostics[True]!=diagnostics[False]),device=self.device)
+-                    dist.all_reduce(mismatch,op=dist.ReduceOp.MAX)
++                    dist.all_reduce(mismatch,op=dist.ReduceOp.MAX,async_op=True).wait()
+                     if mismatch.item():rejected.append("instrumentation_changed")
+                 if plain or rejected:
+                     if plain:return
+@@ -1110,7 +1112,15 @@ class MoVATrainer(BaseTrainer):
+         sync()
+ 
+     def cleanup(self,on_error=False):
+-        from . import heavy
+-        if on_error:heavy.clean()
+-        else:heavy.check_clean()
+-        if dist.is_initialized(): dist.destroy_process_group()
++        from . import heavy,private_compute
++        failed=True
++        try:
++            if on_error:heavy.clean()
++            else:heavy.check_clean()
++            if dist.is_initialized(): dist.destroy_process_group()
++            failed=on_error
++        finally:
++            state=getattr(self,"_private_state",None)
++            if state is not None:
++                self._private_state=None
++                private_compute.finish(state,on_error=failed)

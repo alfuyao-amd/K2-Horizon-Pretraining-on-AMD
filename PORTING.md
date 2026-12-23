@@ -181,6 +181,29 @@ To exercise the reconstructed clone, set `P="$AUDIT/source"` and update `D`, `M`
 
 A useful port review starts with the [7B dense case](REPRODUCE.md#primus-dense). Choose the [36B paired experiment](REPRODUCE.md#mova), [375B pipeline](REPRODUCE.md#pipeline) or [integration route](REPRODUCE.md#bridges) according to the change you need to validate. The report separates the baseline for each intervention. The 375B second cold start tests repeatability, while the MoVA A–B–B–A experiment measures the impact of a change.
 
+<a id="mova-isolation"></a>
+### Audit the optional 36B compute-stream patch
+
+The [four-file patch](mova36-isolation/isolation.patch) applies **after** the 15 Primus commits. The bundle tip and original launcher remain unchanged. Use the verified Primus clone and pinned Megatron-LM submodule from §5. Choose a new path. The [runner](mova36-isolation/run.py) without `--train` needs no model weights or GPUs.
+
+```bash
+cd "$KIT"
+test "$STACK" = primus
+export TRIAL="$AUDIT/mova-source"
+python -IB mova36-isolation/run.py "$AUDIT/source" "$TRIAL"
+git -C "$TRIAL/Primus" diff --cached --stat
+test "$(git -C "$TRIAL/Primus" write-tree)" = 7abb6ca8bbed41756dce0b1f82f08e468ad66fa3
+```
+
+The staged index contains the changes. `HEAD` remains at `6521e96`. Compare `examples/mova_fsdp/train-private1.sh` with the stock launcher. In `primus/backends/mova_fsdp/`, inspect `private_compute.py` for stream creation and compute-unit mask verification, then `trainer.py` and `network.py` for stream lifetime and the ordered reductions. Use a different new directory to [run the probe and training](REPRODUCE.md#mova-isolation). The [measured results](TECHNICAL_REPORT.md#mova-isolation) apply to the combined change.
+
+To verify reversal in the unmodified audit copy, run the following after inspecting the staged files.
+
+```bash
+git -C "$TRIAL/Primus" apply --reverse --index "$KIT/mova36-isolation/isolation.patch"
+test "$(git -C "$TRIAL/Primus" write-tree)" = 7fdd0ac65e1b8744b2710b5ee998e9c45c0bb427
+```
+
 ## 6. Carry a change to a different upstream revision
 
 Start only after the exact-base reconstruction and relevant correctness checks pass. Use a separate clean test clone of your chosen upstream revision. Record its commit and submodule revisions. Compare the changed interfaces with the patches in `$AUDIT/patches`. For a selected patch, first run `git apply --check /path/to/selected.patch` in the test clone. If it applies, inspect it and run `git apply --index /path/to/selected.patch`. Follow the proven commit order and inspect `git diff --cached`. On conflicts, reconcile the affected tensor and runtime contracts explicitly. Avoid applying generated blobs to a changed manifest without checking its hashes.

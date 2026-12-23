@@ -1,6 +1,6 @@
 # K2 Horizon pretraining on AMD Instinct GPUs · Engineering report
 
-**Measurements from 14–18 December 2026 and independent checks on 21 December**
+**Measurements from 14–18 December 2026, independent checks on 21 December and 36B queue experiments on 23 December**
 
 Six K2 Horizon checkpoints completed training updates in Primus. The native xLLM loop also ran on ROCm for 7B, 36B and 375B. Two additional 7B integrations let a user keep one framework's entry point while selecting the other for execution. The [Level 1 runbook](REPRODUCE.md) supplies the pinned Git bases, package verification, staging, launch commands, output locations and checks.
 
@@ -14,7 +14,7 @@ The tables give the measured configurations. The accompanying implementation not
 |---|---|---|
 | Does the native loop update real model weights? | The 7B xLLM check completed three optimizer updates on one MI355X. | The check uses one fixed passage. See [the numerical results](#native-smoke). |
 | How far did one GPU go? | Primus 7B at 8,192 tokens went from 10,561 to **20,287 tokens/s**. | Repeated text, short windows, several changes and device allocations. |
-| What is the best controlled 36B result? | **9,985.90 tokens/s/GPU** on eight GPUs, **+2.25%** against the matched 9,766.21 control. | Synthetic ordinary-token inputs. Prior experiments used different controls. |
+| Can 36B reproduce the original 9,985.90 tokens/s/GPU? | A [dedicated compute stream](#mova-isolation) yielded **10,019.96 and 10,025.68 tokens/s/GPU** on two hosts, each with eight GPUs. | Two launches per host, synthetic ordinary-token inputs. The small margin above the reference does not establish a new performance ceiling. |
 | Does distributed training work? | Primus 375B at 512 tokens went from 32,967 to **92,773 targets/s** across 32 GPUs, **2.81×** the initial rate. At 8,192 tokens the measured rate was **74,517.99 targets/s** (2,328.69 per GPU, 15.66% MFU). | Two independent windows per endpoint. Sequence length, batch and recomputation differ between the two workloads. |
 | Can either framework call the other? | Both 7B prototypes performed updates on one GPU and crossed 40% model FLOP utilization on eight. | Their batches, execution paths and checks differ. Neither adapter exposes all options of both frameworks. |
 
@@ -51,6 +51,7 @@ After [setup](REPRODUCE.md#setup), look under `work/Primus/` or `work/xllm/` fro
 | xLLM [36B and 375B](REPRODUCE.md#native-sparse) | `rocm/k2/run.sh` | `rocm/k2/variants/36b/load_hf.py` and `rocm/k2/variants/375b-pp/train.py` |
 | Primus [dense models](REPRODUCE.md#primus-dense) | `examples/megatron/k2_horizon/train.sh` | `examples/megatron/k2_horizon/measure.py` |
 | Primus [36B MoVA](REPRODUCE.md#mova) | `examples/mova_fsdp/train.sh` | `examples/mova_fsdp/measure.py` |
+| Primus [36B dedicated compute stream](REPRODUCE.md#mova-isolation) | [Kit runner](mova36-isolation/run.py) | [Staged changes](mova36-isolation/isolation.patch) and [queue and timing checks](mova36-isolation/check.py) |
 | Primus [375B pipeline](REPRODUCE.md#pipeline) | `examples/k2_pipeline/train.sh` | `examples/k2_pipeline/measure.py` and `examples/k2_pipeline/k2_identity.py` |
 | Primus [7B integrations](REPRODUCE.md#bridges) | `examples/k2_bridges/run.py` | `examples/k2_bridges/verify.py` |
 
@@ -133,7 +134,7 @@ Across the original and final windows, 0.9B gained **42.20%**, 3.7B **69.73%**, 
 <a id="mova"></a>
 ## 4. Primus MoVA-36B-A4B at 8,192 tokens
 
-[Run the 36B comparison](REPRODUCE.md#mova)
+[Run the 36B comparison](REPRODUCE.md#mova) · [Two-host queue isolation results](#mova-isolation)
 
 ### From a working route to a controlled comparison
 
@@ -221,6 +222,43 @@ All three launches used the same eight GPUs. With the limit at two, one rank sha
 The candidate gained **7.70%** across the last two launches and remained **4.33%** below the historical 9,985.90 tokens/s/GPU. Inputs, reported losses, gradient norms, bias and routing counts agreed across the two runs. A separate four-queue trial stopped at the memory check before either candidate window. These observations identify a scheduling effect on one host. They do not establish a physical GPU fault or explain why the runtime assigned those queues. Use [three queues](REPRODUCE.md#queue-check) only as a diagnostic until independent repeats confirm the effect on your setup.
 
 **Inspect in Primus.** See `examples/mova_fsdp/hf_reference.py`, `train.sh` and `measure.py`. The backend in `primus/backends/mova_fsdp/` contains `trainer.py`, `relay.py`, `gate_dw.py`, `delta_fused.py`, `lookahead.py` and `down_dw.py`. The current comparison pairs the R123 implementation with the R143 candidate. Earlier R99 and R114 code is in Git history.
+
+<a id="mova-isolation"></a>
+### Dedicated compute stream on two eight-GPU hosts · 23 December 2026
+
+**Both hosts reproduced the historical R143 rate of 9,985.90 target tokens/s/GPU after a fresh restart.** Each host ran two separately launched trials, each using the same eight MI355X GPUs on that host. The sequence length was 8,192, the global batch 64 and the microbatch eight. The two hosts ran independently.
+
+**Why changing the queue limit alone was unreliable.** On host 1 the original R123 control and R143 candidate measured 9,431.13 and 9,343.29 tokens/s/GPU (−0.93%). Raising the queue limit from two to three changed these to 8,674.19 and 8,694.60 (+0.24%). Both launches passed training and numerical checks but missed the required gain above 1%. Comparing R143 across those launches, throughput fell 6.94%. On host 2, the [earlier diagnostic](#queues) improved R143 by 7.70% but still missed the historical rate.
+
+With the original limit of two on host 1, the two-hop feed-forward transfer shared a queue with main computation on one rank. In the first candidate profile, that rank could overlap neither the first return transfer with local forward work nor the input-gradient relay with weight-gradient computation in any of 45 routed layers. Other ranks waited for it at the next reduction. At a limit of three, the conflict moved to direct expert communication and expert-gradient reduce-scatter on other ranks. A queue limit alone cannot specify where each stream submits work.
+
+**What changed.** The [optional patch](PORTING.md#mova-isolation) makes three changes together. The tests measure their combined effect.
+
+1. Each rank creates a dedicated HIP stream for the main model computation. It passes through the inherited compute-unit mask and verifies all 256 compute units and normal priority. The stream waits for prior work on the default stream before setup. The worker restores the original stream on exit.
+2. The launcher limits the regular queue pool to one slot for communication and supporting operations. The dedicated stream is separate. The pool setting does not count all active hardware queues.
+3. Five all-reduce call sites submit work asynchronously and immediately wait on the consumer stream before the result is used. They cover gradient norms, loss and validity checks, bias updates and the extra profiling comparison. This preserves the data dependencies while allowing the collective to execute on its own queue.
+
+**Within each launch**, both arms use the new stream arrangement. A is R123 and B is R143. Each A–B–B–A window has two warmups and 40 timed updates. Each rate pools the two windows for that arm, with allocation retries included. All rates below are target tokens/s/GPU.
+
+| Host and launch | A control | B candidate | B vs. A | A drift |
+|---|---:|---:|---:|---:|
+| 1, first | 9,795.07 | 10,024.26 | +2.34% | 0.067% |
+| 1, restart | 9,800.08 | 10,015.66 | +2.20% | 0.040% |
+| 2, first | 9,799.76 | 10,025.73 | +2.31% | 0.032% |
+| 2, restart | 9,792.92 | 10,025.62 | +2.38% | 0.003% |
+
+**Across launches**, compare the same R143 candidate with its earlier two-queue measurement on the same host. The new rate pools 160 timed candidate updates per host. This comparison includes process restart and environment variation.
+
+| Host | Original R143 | Dedicated stream, pooled R143 | Change vs. original |
+|---|---:|---:|---:|
+| 1 | 9,343.29 | **10,019.96** | +7.24% |
+| 2 | 8,870.48 | **10,025.68** | +13.02% |
+
+All eight B windows fell between 10,011.76 and 10,030.45. The four trials passed the original numerical and memory checks and matched 31 of 32 top predictions before the first update. The experiments kept the drivers and clock settings unchanged.
+
+**What the profiles show.** After the first A and first B windows, each rank recorded an extra step outside the timed interval. Across 64 captures, all 75,776 collective kernels submitted to a different HSA queue from the main computation. Another 57,568 auxiliary kernels, including packing and movement, used the communication queue. In every B capture set, the forward return transfer, input-gradient relay and V-gradient exchange each overlapped the corresponding computation in 360 of 360 rank-layer pairs. Mean communication time without concurrent computation in the sampled B steps was 545.69 ms on host 1 and 547.34 ms on host 2, close to the original reference of 552.72 ms.
+
+The profiles establish separation in the sampled steps. They cannot show permanent ownership of physical scheduling slots or guarantee the same placement on other HIP releases. The measured trials used the four source files and probe supplied here. The packaging wrapper was checked separately for staging and reversal. Use the [run and verification instructions](REPRODUCE.md#mova-isolation) to test the complete path on your own system.
 
 <a id="pipeline"></a>
 ## 5. Primus K2 Horizon 375B-A23B on four nodes

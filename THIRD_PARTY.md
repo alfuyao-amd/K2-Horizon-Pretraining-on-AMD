@@ -13,7 +13,7 @@ The [source notices](LICENSES/Source-notices.txt) include the original PyTorch, 
 
 ## Changes to upstream code
 
-The Primus bundle adds K2 Horizon model definitions, ROCm kernels, launchers, two xLLM integration paths and verification scripts. The `gfx942/` directory contains additional overrides for MI325X and MI300X.
+The Primus bundle adds K2 Horizon model definitions, ROCm kernels, launchers, two xLLM integration paths and verification scripts. The optional [four-file MoVA patch](mova36-isolation/isolation.patch) ships separately with the [Primus MIT notice](mova36-isolation/Primus-MIT.txt). The `gfx942/` directory contains additional overrides for MI325X and MI300X.
 
 The xLLM bundle modifies the following upstream files for ROCm. Changes cover imports, model construction, numerical operations, distributed training, optimizer updates and logging. Case-specific copies under `rocm/k2/variants/` and the integration overlays in Primus `examples/k2_bridges/` also adapt upstream source. The [porting guide](PORTING.md) reconstructs each change from the pinned base and provides the exact Git diffs.
 

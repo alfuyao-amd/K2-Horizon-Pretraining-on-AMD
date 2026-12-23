@@ -1,0 +1,9 @@
+# Keep the distributed snapshot byte-identical across Git checkout settings.
+*.bundle binary
+*.md -text
+*.py text eol=lf
+*.sh text eol=lf
+SHA256SUMS text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+LICENSES/* -text

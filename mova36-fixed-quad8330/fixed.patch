@@ -1,0 +1,440 @@
+diff --git a/examples/mova_fsdp/train-private1.sh b/examples/mova_fsdp/train-private1.sh
+index b1c1b82a410e87d93fd12830261df8f5847cb00f..6ecf1fc9787b893c9c10bbe81c6048796a96cbed 100644
+--- a/examples/mova_fsdp/train-private1.sh
++++ b/examples/mova_fsdp/train-private1.sh
+@@ -14,7 +14,15 @@ pkg=$(cd "$(dirname "$0")" && pwd -P)
+ (
+     cd "$pkg/../.."
+     sha256sum --check --strict - <<'PINS'
+-bb0c7fafab5b07fb7a218a77f98401ce9bab0153bd0352abf8fe1689b9fa8f76  primus/backends/mova_fsdp/trainer.py
++7cf801b1e84d72098df644faea2945d2c5120a71f4e8b7ed94533acb0b64a5b9  primus/backends/mova_fsdp/trainer.py
++9b0dab187ea78188e503cc3226d555159d93f661ab6d689e41be09e3630d7c9f  primus/backends/mova_fsdp/attn_search.py
++4145e08b7f7fa54f95f489a83f5af0e6dee600bfdc397dadcd7459b7ca15805b  primus/backends/mova_fsdp/q32_quad.py
++be67624bb4c18efc176a1eef715b56db1d96e36e6ccdd886f6494dc5ec6d5e2a  primus/backends/mova_fsdp/roller8330.py
++fc8008a9df0b3ca7677ffc1fe56853928f4579b61c9d691f6a6eba834dc489ad  primus/backends/mova_fsdp/kv_study.py
++208537a7cda338f4e743e71395040e798b26c2a081c56670269b75da77295cc7  primus/backends/mova_fsdp/q_study.py
++4fb9d4f0450ed44658dea8936136b2f0a3368d82845b4b532807e6ba505d5342  primus/backends/mova_fsdp/kv_dispatch.py
++cdcc18adc9c6f562e8d1be12fdf997c40f4478ac2e48e845ff7f88e4e6630e18  primus/backends/mova_fsdp/kv_receipt.py
++3af16f4e0e8f12511eb6084e531b880e3a8e0f1113e4e5e39c55834f72ab2da1  primus/backends/mova_fsdp/trace_parse.py
+ 3e8b9195900624f27ace9553da6c9a0a2e21731507c9fdceb0aec73f7e22c24c  primus/backends/mova_fsdp/network.py
+ 03842aca2416dafdff57b7f4fb3b7b41a7b1ac5dcc2a31dadf96fa9d9209cf51  primus/backends/mova_fsdp/private_compute.py
+ 91556010dfbbb217de0d1ad18275bce437e35d8633e1b20dee65f55e8b596c20  examples/mova_fsdp/train.sh
+diff --git a/primus/backends/mova_fsdp/attn_search.py b/primus/backends/mova_fsdp/attn_search.py
+index 0c03035030123e12c6f5929e8fe05eb919bcb121..aaccd0905cc1f7c327ee73c82ac9ccf43fcdb483 100644
+--- a/primus/backends/mova_fsdp/attn_search.py
++++ b/primus/backends/mova_fsdp/attn_search.py
+@@ -98,6 +98,10 @@ def select(flags):
+ def launch(kind,key,inputs,outputs,record=False):
+     b,s,h,d=inputs[0].shape
+     assert h==32 and d==128 and s in (512,8192)
++    if kind=="q":
++        from . import q_study
++        if q_study.active is not None:
++            return q_study.issue(inputs,outputs,_arbor_q_bwd_tiled,HITS,key,record)
+     if kind=="kv":
+         from . import kv_dispatch
+         if kv_dispatch.ACTIVE:
+diff --git a/primus/backends/mova_fsdp/kv_dispatch.py b/primus/backends/mova_fsdp/kv_dispatch.py
+index 6f21afa96e0d25ae5211a83db0eb594418d303e3..eed2c1990d8e4744b65ccc3fb4161b3b2100bf19 100644
+--- a/primus/backends/mova_fsdp/kv_dispatch.py
++++ b/primus/backends/mova_fsdp/kv_dispatch.py
+@@ -2,20 +2,27 @@
+ from . import kfkv_kernel as code
+ from .kv_choice import INDEX,SHAPE,select
+ from .kv_receipt import signature
++from . import kv_study
+ ACTIVE=False
+ CALLS=0
+-def setup(flags,current):
++def setup(flags,current,case):
+     global ACTIVE,INDEX,SHAPE
+     INDEX,SHAPE=select(flags)
+     ACTIVE='kfkv'in flags
+     if ACTIVE:
+         assert current['kv']=='b128x'
+         assert INDEX in (5,15) and list(code.GRID[INDEX])==SHAPE and list(code.GRID[0])==[128,4,1,32,3,0]
++        assert INDEX==15
++        assert ('tier107' in flags)==(case in ('winner','confirm'))
++        INDEX=8330 if 'tier107' in flags else 15
+ def launch(inputs,outputs,original,prior,key,record):
+     global CALLS
+     assert ACTIVE and key=='b128x'
+-    code.kv_into(inputs,outputs,INDEX,original)
+-    if _VALIDATE and INDEX==15:
++    if INDEX==15:
++        code.kv_into(inputs,outputs,INDEX,original)
++    else:
++        kv_study.launch(inputs,outputs,INDEX)
++    if _VALIDATE and INDEX in kv_study.MODULES:
+         _compare(inputs,outputs,original)
+     CALLS+=1
+     if record:
+@@ -36,7 +43,7 @@ def _compare(inputs,outputs,original):
+     # Only at S512 candidate and first 8192 warm step, before the GQA head sum.
+     # The existing K5 kernel sees the same Q,K,V,dY,LSE,Delta. No independent timing.
+     import torch
+-    assert len(outputs)==2 and _VALIDATE and INDEX==15
++    assert len(outputs)==2 and _VALIDATE and INDEX in kv_study.MODULES
+     ref=tuple(torch.empty_like(x) for x in outputs)
+     code.kv_into(inputs,ref,5,original)
+     for a,b in zip(outputs,ref):
+@@ -48,7 +55,7 @@ def finish(name,verify):
+     global _VALIDATE
+     assert _VALIDATE is verify and ACTIVE and CALLS==48
+     cells=(512 if name.startswith("check_") or name.endswith("_s512") else 65536)*32*128
+-    count=48*int(verify and INDEX==15)
++    count=48*int(verify and INDEX in kv_study.MODULES)
+     assert [n for n,_ in _CHECKS]==[cells]*(count*2)
+     if count:
+         import torch
+diff --git a/primus/backends/mova_fsdp/kv_receipt.py b/primus/backends/mova_fsdp/kv_receipt.py
+index d60070bff769b0aca4f2bf5ac6fbb18969e65b5d..d1d703af1a8c17f0095288bf58969dda0593de82 100644
+--- a/primus/backends/mova_fsdp/kv_receipt.py
++++ b/primus/backends/mova_fsdp/kv_receipt.py
+@@ -1,10 +1,11 @@
+ """Match every dKV dispatch to a physically observed single-kernel grid and the isolated variant."""
+ import math
+ SYMBOL={5: '_kf_kv_bwd', 15: '_dkv_tight'}
++SYMBOL.update({8330: '_dkv_roller8330'})
+ def signature(index,shape,count,b,s):
+     assert index in SYMBOL and (b,s) in ((1,512),(8,8192))
+     bn,nw,ns,mi,p,peel=shape
+-    return dict(kind='kv',variant='GluonCDNA4' if index==15 else 'KernelForge',idx=index,grid=[s//bn,b*32],seq=s,steps=count,
++    return dict(kind='kv',variant='GluonCDNA4' if index!=5 else 'KernelForge',idx=index,grid=[s//bn,b*32],seq=s,steps=count,
+                 tile=bn,warps=nw,stages=ns,mfma=mi,order=p,peel=peel,symbol=SYMBOL[index])
+ def rounds(rows,arm,n,flags,index):
+     enabled='kfkv'in flags
+@@ -26,7 +27,7 @@ def capture(timeline,enabled,index,shape):
+     rows=timeline['kfkv_grids']
+     assert len(rows)==48*int(enabled) and len(set(r[0] for r in rows))==len(rows)
+     stream=timeline['events']
+-    observations=[i for i,e in enumerate(stream) if e[3]=='kernel'and e[4] in ('_kf_kv_bwd.kd', '_dkv_tight.kd')]
++    observations=[i for i,e in enumerate(stream) if e[3]=='kernel'and e[4] in ('_kf_kv_bwd.kd', '_dkv_tight.kd', '_dkv_roller8330.kd')]
+     assert all(stream[i][4]==SYMBOL[index]+'.kd' for i in observations)
+     assert observations==[row[0]for row in rows]
+     assert sum(e[4]=='_arbor_kv_bwd_tiled.kd'for e in stream)==48*int(not enabled)
+diff --git a/primus/backends/mova_fsdp/kv_study.py b/primus/backends/mova_fsdp/kv_study.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..78304cb9500c578d4d4cdf552e6e6e5cb426e0b7
+--- /dev/null
++++ b/primus/backends/mova_fsdp/kv_study.py
+@@ -0,0 +1,21 @@
++"""Fixed dKV chosen before launch. No timing/election logic in this direct comparison."""
++from .roller8330 import _dkv_roller8330
++MODULES=(15,8330)
++
++def launch(inputs, outputs, key):
++    import torch
++    q,k,v,dy,lse,delta = inputs
++    dk,dv = outputs
++    b,s,h,d = q.shape
++    assert (b,s) in ((8,8192),(1,512)) and (h,d) == (32,128)
++    assert q.shape == dy.shape == dk.shape == dv.shape and k.shape == v.shape == (b,s,8,128)
++    assert lse.shape == delta.shape == (b,32,s)
++    assert q.dtype == k.dtype == v.dtype == dy.dtype == dk.dtype == dv.dtype == torch.bfloat16
++    assert lse.dtype == delta.dtype == torch.float32
++    assert q.is_cuda and all(x.device == q.device and x.is_contiguous() and x.data_ptr()%16 == 0
++                             for x in (*inputs,*outputs))
++    assert key==8330
++    return _dkv_roller8330[(s//128,b*32)](*inputs,*outputs,s,True,16,num_warps=4,
++                                       num_stages=1,matrix_instr_nonkdim=32)
++
++
+diff --git a/primus/backends/mova_fsdp/q32_quad.py b/primus/backends/mova_fsdp/q32_quad.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..16ae9f1f3b8f5d4fa9503d69c82724aaaea4795d
+--- /dev/null
++++ b/primus/backends/mova_fsdp/q32_quad.py
+@@ -0,0 +1,69 @@
++"""Causal query gradient. Compute one 32-row slice per wave in native order."""
++from triton.experimental import gluon
++import triton.experimental.gluon.language as gl
++from triton.experimental.gluon.language.amd import cdna4
++from triton.experimental.gluon.language.amd.cdna4 import async_copy as ac
++
++@gluon.jit
++def _step(q,dy,l,delta,acc,K,V,sk,sv,rk,rv,idx,BM:gl.constexpr,FUTURE:gl.constexpr, MASK:gl.constexpr, MMA:gl.constexpr):
++    ac.wait_group(0)
++    gl.barrier()
++    kt=sk.permute([1,0]).load(gl.DotOperandLayout(1,MMA,8))
++    vt=sv.permute([1,0]).load(gl.DotOperandLayout(1,MMA,8))
++    if FUTURE:
++        ac.buffer_load_to_shared(rk,K,idx+32768)
++        ac.buffer_load_to_shared(rv,V,idx+32768)
++        ac.commit_group()
++    z=gl.full((BM,32),0.,gl.float32,layout=MMA)
++    a=cdna4.mfma(q,kt,z)*0.08838834764831845
++    p=gl.exp2((a-l[:,None])*1.4426950408889634)
++    if MASK>=0:
++        n=MASK+gl.arange(0,32,layout=gl.SliceLayout(0,MMA))
++        m=gl.arange(0,BM,layout=gl.SliceLayout(1,MMA))%64
++        p=gl.where(n[None,:]<=m[:,None],p,0.)
++    dp=cdna4.mfma(dy,vt,z)
++    ds=(p*(dp-delta[:,None])).to(gl.bfloat16)
++    y=sk.load(gl.DotOperandLayout(1,MMA,4))
++    x=gl.convert_layout(ds,gl.DotOperandLayout(0,MMA,4))
++    return cdna4.mfma(x,y,acc)
++
++@gluon.jit
++def _compute(Q,K,V,DY,LSE,DELTA,DQ,S:gl.constexpr,BM:gl.constexpr,W:gl.constexpr):
++    gl.static_assert(BM==32*W)
++    gl.static_assert(W==4 or W==8)
++    QIO:gl.constexpr=gl.BlockedLayout([1,8],[4,16],[W,1],[1,0])
++    MMA:gl.constexpr=gl.amd.AMDMFMALayout(4,[32,32,16],True,[W,1])
++    SM:gl.constexpr=gl.SwizzledSharedLayout(8,1,16,[1,0])
++    G:gl.constexpr=BM//64
++    tile=gl.program_id(0)
++    bh=gl.program_id(1)*G
++    b,h=bh//32,bh%32
++    r=gl.arange(0,BM,layout=gl.SliceLayout(1,QIO))
++    d=gl.arange(0,128,layout=gl.SliceLayout(0,QIO))
++    qidx=(((b*S+tile*64+r%64)*32+h+r//64)[:,None])*128+d[None,:]
++    q=gl.convert_layout(cdna4.buffer_load(Q,qidx),gl.DotOperandLayout(0,MMA,8))
++    dy=gl.convert_layout(cdna4.buffer_load(DY,qidx),gl.DotOperandLayout(0,MMA,8))
++    v=gl.arange(0,BM,layout=gl.SliceLayout(1,MMA))
++    ml=(bh+v//64)*S+tile*64+v%64
++    l=cdna4.buffer_load(LSE,ml)
++    delta=cdna4.buffer_load(DELTA,ml)
++    sk=gl.allocate_shared_memory(gl.bfloat16,[32,128],SM)
++    sv=gl.allocate_shared_memory(gl.bfloat16,[32,128],SM)
++    rk=gl.allocate_shared_memory(gl.bfloat16,[32,128],SM)
++    rv=gl.allocate_shared_memory(gl.bfloat16,[32,128],SM)
++    n=gl.arange(0,32,layout=gl.SliceLayout(1,QIO))
++    kidx=((b*S+n[:,None])*8+h//4)*128+d[None,:]
++    ac.buffer_load_to_shared(sk,K,kidx)
++    ac.buffer_load_to_shared(sv,V,kidx)
++    ac.commit_group()
++    acc=gl.full((BM,128),0.,gl.float32,layout=MMA)
++    for j in range(0,tile*64,64):
++        acc=_step(q,dy,l,delta,acc,K,V,sk,sv,rk,rv,kidx+j*1024,BM,True,-1,MMA)
++        acc=_step(q,dy,l,delta,acc,K,V,rk,rv,sk,sv,kidx+(j+32)*1024,BM,True,-1,MMA)
++    acc=_step(q,dy,l,delta,acc,K,V,sk,sv,rk,rv,kidx+tile*65536,BM,True,0,MMA)
++    acc=_step(q,dy,l,delta,acc,K,V,rk,rv,sk,sv,kidx,BM,False,32,MMA)
++    gl.store(DQ+qidx.to(gl.int64),gl.convert_layout((acc*0.08838834764831845).to(gl.bfloat16,fp_downcast_rounding='rtne'),QIO))
++
++@gluon.jit
++def _dq146_quad(Q,K,V,DY,LSE,DELTA,DQ,S:gl.constexpr):
++    _compute(Q,K,V,DY,LSE,DELTA,DQ,S,256,8)
+diff --git a/primus/backends/mova_fsdp/q_study.py b/primus/backends/mova_fsdp/q_study.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e008255ec217541d8f1bf4812ab153171b2327c
+--- /dev/null
++++ b/primus/backends/mova_fsdp/q_study.py
+@@ -0,0 +1,69 @@
++"""Private dQ experiment. The W1 kernel stays callable as the BF16 oracle."""
++import torch
++
++SPEC = {"quad": ("_dq146_quad", 4, 8),
++        "w1": ("_arbor_q_bwd_tiled", 1, 1)}
++active = validate = None
++calls = elements = 0
++checks = []
++
++
++def start(case, flags, verify):
++    global active, validate
++    assert active is validate is None and not checks and calls == elements == 0
++    assert type(verify) is bool and {"aq", "lds76", "vd", "d128", "fa32"} <= set(flags)
++    fixed = "tier107" in flags
++    assert fixed == (case in ("winner","confirm"))
++    active = "quad" if fixed else "w1"
++    validate = verify
++
++
++def issue(inputs, outputs, reference, hits, key, record):
++    global calls, elements
++    assert key == "w1" and calls < 48 and active in SPEC
++    q, k, v, dy, lse, delta = inputs
++    out, = outputs
++    b, s, h, d = q.shape
++    assert (b, s) in ((1, 512), (8, 8192)) and (h, d) == (32, 128)
++    assert q.shape == dy.shape == out.shape and k.shape == v.shape == (b, s, 8, d)
++    assert lse.shape == delta.shape == (b, 32, s)
++    assert q.dtype == dy.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16
++    assert lse.dtype == delta.dtype == torch.float32 and not torch.is_grad_enabled()
++    assert q.is_cuda and all(t.device == q.device and t.is_contiguous() and
++                             t.data_ptr() % 16 == 0 for t in (*inputs, out))
++    assert out.data_ptr() not in [t.data_ptr() for t in inputs]
++    symbol, group, waves = SPEC[active]
++    grid = (s // 64, b * 32 // group)
++    if active == "w1":
++        reference[grid](*inputs, out, s, 64, 0, num_warps=1, num_stages=1)
++    else:
++        assert active == "quad"
++        from .q32_quad import _dq146_quad as kernel
++        kernel[grid](*inputs, out, s, num_warps=waves, num_stages=1)
++        if validate:
++            ref = torch.empty_like(out)
++            reference[(s // 64, b * 32)](*inputs, ref, s, 64, 0, num_warps=1, num_stages=1)
++            checks.append((out.view(torch.int64) == ref.view(torch.int64)).all())
++    calls += 1
++    elements += out.numel()
++    if record:
++        hits["q"] = dict(kind="q", variant=active, symbol=symbol, grid=list(grid),
++                         tile=64, group=group, warps=waves, stages=1, seq=s,
++                         steps=hits.get("q", {}).get("steps", 0) + 1)
++
++
++def finish(name, verify):
++    global active, validate, calls, elements
++    assert active in SPEC and validate is verify
++    tokens = 512 if name.startswith("check_") or name.endswith("_s512") else 65536
++    assert calls == 48 and elements == calls * tokens * 32 * 128
++    assert len(checks) == (48 if validate and active != "w1" else 0)
++    if checks:
++        assert torch.stack(checks).all().item(), "dQ raw BF16 mismatch vs W1"
++    receipt = dict(kernel=SPEC[active][0], choice=active, calls=calls, elements=elements,
++                   checked=len(checks), oracle="w1" if checks else None,
++                   exact=True if checks else None)
++    checks.clear()
++    active = validate = None
++    calls = elements = 0
++    return receipt
+diff --git a/primus/backends/mova_fsdp/roller8330.py b/primus/backends/mova_fsdp/roller8330.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4846ebfc5c5a6c515ea5214305637039e27b91b
+--- /dev/null
++++ b/primus/backends/mova_fsdp/roller8330.py
+@@ -0,0 +1,89 @@
++"""R76 dKV. Offline CDNA4 two-stage LDS residency for both uses of Q and dY."""
++from triton.experimental import gluon
++import triton.experimental.gluon.language as gl
++from triton.experimental.gluon.language.amd import cdna4
++from triton.experimental.gluon.language.amd.cdna4 import async_copy as ac
++
++@gluon.jit
++def _roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,j,smq,smd,otherq,otherd,tmp,vtmp,S:gl.constexpr,MORE:gl.constexpr,
++                MASK:gl.constexpr,IO:gl.constexpr,MMA:gl.constexpr,TRANS:gl.constexpr):
++    _m=gl.arange(0,64,layout=gl.SliceLayout(1,IO))
++    m=j+(_m^((((_m>>2)^(_m>>3))&1)*12))
++    d=gl.arange(0,128,layout=gl.SliceLayout(0,IO))
++    addr=((b*S+m[:,None])*32+h)*128+d[None,:]
++    _ml=gl.arange(0,64,layout=gl.SliceLayout(0,MMA))
++    ml=j+(_ml^((((_ml>>2)^(_ml>>3))&1)*12))
++    n=tile*128+gl.arange(0,128,layout=gl.SliceLayout(1,MMA))
++    ac.wait_group(0)
++    gl.barrier()
++    l=cdna4.buffer_load(LSE,gl.max_contiguous(gl.multiple_of(bh*S+ml,4),4))
++    delta=cdna4.buffer_load(DELTA,gl.max_contiguous(gl.multiple_of(bh*S+ml,4),4))
++    qt=smq.permute([1,0]).load(gl.DotOperandLayout(1,MMA,8))
++    dyt=smd.permute([1,0]).load(gl.DotOperandLayout(1,MMA,8))
++    zero=gl.full((128,64),0.,gl.float32,layout=MMA)
++    a=cdna4.mfma(k,qt,zero)*0.08838834764831845
++    p=gl.exp2((a-l[None,:])*1.4426950408889634)
++    if MASK:
++        p=gl.where(n[:,None]<=ml[None,:],p,0.)
++    if MORE:
++        ac.buffer_load_to_shared(otherq,Q,addr+262144)
++        ac.buffer_load_to_shared(otherd,DY,addr+262144)
++        ac.commit_group()
++    dp=cdna4.mfma(v,dyt,zero)
++    ds=(p*(dp-delta[None,:])).to(gl.bfloat16)
++    qp=smq.load(gl.DotOperandLayout(1,MMA,8))
++    dyp=smd.load(gl.DotOperandLayout(1,MMA,8))
++    sk=tmp.reshape([128,64])
++    sk.store(ds)
++    gl.barrier()
++    dk=cdna4.mfma(sk.load(gl.DotOperandLayout(0,MMA,8)),qp,dk)
++    gl.barrier()
++    sk.store(p.to(gl.bfloat16))
++    gl.barrier()
++    dv=cdna4.mfma(sk.load(gl.DotOperandLayout(0,MMA,8)),dyp,dv)
++    return dk,dv
++
++@gluon.jit
++def _dkv_roller8330(Q,K,V,DY,LSE,DELTA,DK,DV,S:gl.constexpr,TRANS:gl.constexpr,SHAPE:gl.constexpr):
++    IO:gl.constexpr=gl.BlockedLayout([1,8],[4,16],[4,1],[1,0])
++    MMA:gl.constexpr=gl.amd.AMDMFMALayout(4,[32,32,16],TRANS,[2,2])
++    SM:gl.constexpr=gl.SwizzledSharedLayout(8,1,SHAPE,[1,0])
++    T:gl.constexpr=S//128
++    u=gl.program_id(1)*T+gl.program_id(0)
++    bh=(u//(32*T))*32+u%32
++    tile=(u//32)%T
++    b,h=bh//32,bh%32
++    n=tile*128+gl.arange(0,128,layout=gl.SliceLayout(1,IO))
++    d=gl.arange(0,128,layout=gl.SliceLayout(0,IO))
++    kidx=((b*S+n[:,None])*8+h//4)*128+d[None,:]
++    k=gl.convert_layout(cdna4.buffer_load(K,kidx),gl.DotOperandLayout(0,MMA,8))
++    v=gl.convert_layout(cdna4.buffer_load(V,kidx),gl.DotOperandLayout(0,MMA,8))
++    dk=gl.full((128,128),0.,gl.float32,layout=MMA)
++    dv=gl.full((128,128),0.,gl.float32,layout=MMA)
++    smq=gl.allocate_shared_memory(gl.bfloat16,[64,128],SM)
++    altq=gl.allocate_shared_memory(gl.bfloat16,[64,128],SM)
++    smd=gl.allocate_shared_memory(gl.bfloat16,[64,128],SM)
++    altd=gl.allocate_shared_memory(gl.bfloat16,[64,128],SM)
++    tmp=gl.allocate_shared_memory(gl.bfloat16,[64,128],SM)
++    vtmp=tmp
++    _m0=gl.arange(0,64,layout=gl.SliceLayout(1,IO))
++    m0=tile*128+(_m0^((((_m0>>2)^(_m0>>3))&1)*12))
++    addr0=((b*S+m0[:,None])*32+h)*128+d[None,:]
++    ac.buffer_load_to_shared(smq,Q,addr0)
++    ac.buffer_load_to_shared(smd,DY,addr0)
++    ac.commit_group()
++    if tile+1<T:
++        dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,tile*128,smq,smd,altq,altd,tmp,vtmp,S,True,True,IO,MMA,TRANS)
++        dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,tile*128+64,altq,altd,smq,smd,tmp,vtmp,S,True,True,IO,MMA,TRANS)
++        for j in range((tile+1)*128,S-128,128):
++            dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,j,smq,smd,altq,altd,tmp,vtmp,S,True,False,IO,MMA,TRANS)
++            dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,j+64,altq,altd,smq,smd,tmp,vtmp,S,True,False,IO,MMA,TRANS)
++        dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,S-128,smq,smd,altq,altd,tmp,vtmp,S,True,False,IO,MMA,TRANS)
++        dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,S-64,altq,altd,smq,smd,tmp,vtmp,S,False,False,IO,MMA,TRANS)
++    else:
++        dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,tile*128,smq,smd,altq,altd,tmp,vtmp,S,True,True,IO,MMA,TRANS)
++        dk,dv=_roller8330_step(Q,DY,LSE,DELTA,k,v,dk,dv,b,h,bh,tile,tile*128+64,altq,altd,smq,smd,tmp,vtmp,S,False,True,IO,MMA,TRANS)
++    outidx=((b*S+n[:,None])*32+h)*128+d[None,:]
++    cdna4.buffer_store(gl.convert_layout((dk*0.08838834764831845).to(gl.bfloat16),IO),DK,outidx)
++    cdna4.buffer_store(gl.convert_layout(dv.to(gl.bfloat16),IO),DV,outidx)
++
+diff --git a/primus/backends/mova_fsdp/trace_parse.py b/primus/backends/mova_fsdp/trace_parse.py
+index 6a8fb83e1e2e7fc03f196d6fc44d798d2e2d57d4..66ac6b384634779e6db7e4bc02acef30544cfda8 100644
+--- a/primus/backends/mova_fsdp/trace_parse.py
++++ b/primus/backends/mova_fsdp/trace_parse.py
+@@ -152,7 +152,7 @@ def parse(doc,rank):
+             down16_grids.append([len(events),args.get("grid"),args.get("block")])
+         if kind=="kernel" and fname in ("_dw16_plan.kd","_dw16_pack.kd","_dw16_gate.kd","_tn_gate.kd","_tn_gate192.kd","_joint192.kd"):
+             dw16_grids.append([len(events),args.get("grid"),args.get("block")])
+-        if kind=="kernel" and fname in ("_kf_kv_bwd.kd","_dkv_tight.kd"):
++        if kind=="kernel" and fname in ('_kf_kv_bwd.kd', '_dkv_tight.kd', '_dkv_roller8330.kd'):
+             kfkv_grids.append([len(events),args.get("grid"),args.get("block")])
+         if kind=="kernel" and fname in ("_segment_map.kd","_gate_dx.kd"):
+             dx5_grids.append([len(events),args.get("grid"),args.get("block")])
+diff --git a/primus/backends/mova_fsdp/trainer.py b/primus/backends/mova_fsdp/trainer.py
+index de81bf499294871ac8fae7f7c354328769ceec85..bb7ed43cee895b5a9da3e1a2f6593c0fd457ad9e 100644
+--- a/primus/backends/mova_fsdp/trainer.py
++++ b/primus/backends/mova_fsdp/trainer.py
+@@ -322,6 +322,8 @@ class MoVATrainer(BaseTrainer):
+         bank_overlap.DX5_ROWS.clear()
+         from . import kv_dispatch
+         kv_dispatch.start(validate)
++        from . import q_study
++        q_study.start(self.case,self.flags,validate)
+         from . import direct_check
+         direct_check.begin(self.flags,validate)
+         model_mesh.qkg_overlap.COUNTS.clear()
+@@ -393,7 +395,7 @@ class MoVATrainer(BaseTrainer):
+             self.emit("peer_hits",name=name,stats=stats,validate=verify,heavy=held,tier107=tier107,delta_cmp=self._delta_proof,down_proof=down_proof,tn_proof=tn_proof,ffn_return=reverse,gap_calls=gap,shift=shifted,
+                       gap_fence=fenced,gap_available=supported,
+                       f_dw16=hits,
+-                      dkv=kv_dispatch.state(),kv_raw=self._key_proof,f_dx=dict(dispatch=5 if bank_overlap.DX5 else 0,calls=bank_overlap.COUNTS.get("f.dx5",0),
++                      dkv=kv_dispatch.state(),kv_raw=self._key_proof,query_proof=self._query_proof,f_dx=dict(dispatch=5 if bank_overlap.DX5 else 0,calls=bank_overlap.COUNTS.get("f.dx5",0),
+                                 empty=bank_overlap.COUNTS.get("f.empty",0),
+                                 capture_rows=list(bank_overlap.DX5_ROWS) if name=="capture" else []),
+                       v_post=bank_overlap.COUNTS.get("v.after_preview",0),v_score={k:v for k,v in bank_overlap.COUNTS.items() if k.startswith("v.score_")},f_score={k:v for k,v in bank_overlap.COUNTS.items() if k.startswith("f.score_")},qkg=dict(model_mesh.qkg_overlap.COUNTS),v_empty=bank_overlap.COUNTS.get("v.empty",0),
+@@ -408,6 +410,8 @@ class MoVATrainer(BaseTrainer):
+         self._delta_proof=delta_guard.finish(name,"d128"in self.flags,verify)
+         from . import kv_dispatch
+         self._key_proof=kv_dispatch.finish(name,verify)
++        from . import q_study
++        self._query_proof=q_study.finish(name,verify)
+         for m in self.blocks:
+             assert not m.dy_pending and m.fa_cache is None
+             assert m.fa_saves==m.fa_hits==int(m.save_fa)
+@@ -913,7 +917,7 @@ class MoVATrainer(BaseTrainer):
+         head.ACTIVE=set(enabled)
+         self.tile_search=attn_search.select(enabled)
+         from . import kv_dispatch
+-        kv_dispatch.setup(enabled,self.tile_search)
++        kv_dispatch.setup(enabled,self.tile_search,case)
+         self.bank_search=projection_search.configure(enabled)
+         from . import deferred
+         deferred.ACTIVE=set(enabled)

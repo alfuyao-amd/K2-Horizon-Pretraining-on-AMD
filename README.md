@@ -66,6 +66,7 @@ Choose one row. Each run guide links to its setup. For Primus dense jobs, place 
 | 7B Primus · 8K tokens | 1 MI325X or MI300X | [Run on gfx942](REPRODUCE.md#gfx942) | [Attention and memory](TECHNICAL_REPORT.md#gfx942) |
 | 0.9B, 3.7B or 32B Primus · 8K | 1, 1 or 4 MI355X | [Dense variants](REPRODUCE.md#dense-variants) | [Mapping and tuning](TECHNICAL_REPORT.md#dense) |
 | 36B MoVA Primus · 8K | 8 MI355X | [Stage inputs](REPRODUCE.md#mova) · [Dedicated compute stream](REPRODUCE.md#mova-isolation) · [Original launcher](REPRODUCE.md#mova-original) | [Two-host results](TECHNICAL_REPORT.md#mova-isolation) · [R143](TECHNICAL_REPORT.md#mova) |
+| Optional 36B MoVA experiment · 8K | 8 MI355X | [Fixed dQ and dKV kernels](OPTIONAL-MOVA36.md) | A separate numerical test passed. The repeat failed the additional timing audit. |
 | 375B Primus PP4 · 512 or 8K | 32 MI355X | [Stage and run two windows](REPRODUCE.md#pipeline) | [512 timing](TECHNICAL_REPORT.md#s512) · [8K checks](TECHNICAL_REPORT.md#s8192) |
 | 36B or 375B xLLM · 512 | 8 or 32 MI355X | [Native checks and PP4](REPRODUCE.md#native-sparse) | [36B](TECHNICAL_REPORT.md#native-36b) · [375B PP4](TECHNICAL_REPORT.md#native-pp4) |
 | 7B xLLM ↔ Primus | 1 or 8 MI355X | [Integration tests](REPRODUCE.md#bridges) | [Route B](TECHNICAL_REPORT.md#route-b) · [Route C](TECHNICAL_REPORT.md#route-c) |

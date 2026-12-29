@@ -8,3 +8,4 @@ SHA256SUMS text eol=lf
 .gitignore text eol=lf
 LICENSES/* -text
 mova36-isolation/* -text
+mova36-fixed-quad8330/* -text
